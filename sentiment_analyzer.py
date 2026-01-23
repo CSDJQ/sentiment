@@ -159,12 +159,104 @@ def predict_single_text(text, preprocessor, tokenizer, model):
     }
     return result
 
-def predict_batch_texts(text_list, preprocessor, tokenizer, model):
-    results = []
-    for text in text_list:
-        result = predict_single_text(text, preprocessor, tokenizer, model)
-        results.append(result)
-    return results
+@paddle.no_grad()
+def predict_batch_texts(text_list, preprocessor, tokenizer, model, batch_size=8, progress_callback=None):
+    """
+    优化的批量预测函数 - 实现真正的批处理
+    """
+    all_results = []
+    
+    # 1. 预处理整个列表
+    cleaned_texts = [preprocessor.clean_text(text) for text in text_list]
+    
+    # 过滤掉空文本，并记录有效索引
+    valid_indices = []
+    valid_texts = []
+    for idx, (orig, cleaned) in enumerate(zip(text_list, cleaned_texts)):
+        if cleaned:  # 非空文本
+            valid_indices.append(idx)
+            valid_texts.append(cleaned)
+    
+    # 如果全部是空文本，直接返回空结果
+    if not valid_texts:
+        return [{
+            "原始文本": text,
+            "清洗后文本": "",
+            "预测标签": -1,
+            "情感类别": "无效文本",
+            "置信度": 0.0,
+            "各类别置信度": {"中性(0)": 0.0, "积极(1)": 0.0, "消极(2)": 0.0}
+        } for text in text_list]
+    
+    # 2. 批量推理
+    batch_results = []
+    total_batches = (len(valid_texts) + batch_size - 1) // batch_size
+    
+    for batch_idx in range(0, len(valid_texts), batch_size):
+        batch_texts = valid_texts[batch_idx:batch_idx+batch_size]
+        
+        # 核心优化：一次性对整批文本编码
+        encoded_inputs = tokenizer(
+            batch_texts,
+            max_length=config.MAX_SEQ_LEN,
+            padding=True,  # 关键：动态padding，减少计算量
+            truncation=True,
+            return_token_type_ids=True,
+            return_tensors='pd'  # 直接返回Paddle Tensor，避免多次转换
+        )
+        
+        # 一次性模型前向计算
+        logits = model(
+            input_ids=encoded_inputs['input_ids'],
+            token_type_ids=encoded_inputs['token_type_ids']
+        )
+        probs = paddle.nn.functional.softmax(logits, axis=-1).numpy()
+        
+        # 处理本批次结果
+        for j in range(len(batch_texts)):
+            prob = probs[j]
+            pred_label = np.argmax(prob).item()
+            confidence = prob[pred_label].item()
+            sentiment_mapping = {0: "中性", 1: "积极", 2: "消极"}
+            sentiment = sentiment_mapping.get(pred_label, "未知")
+            
+            batch_results.append({
+                "原始文本": text_list[valid_indices[batch_idx+j]],  # 用原始索引获取原文本
+                "清洗后文本": batch_texts[j],
+                "预测标签": pred_label,
+                "情感类别": sentiment,
+                "置信度": round(confidence, 4),
+                "各类别置信度": {
+                    "中性(0)": round(prob[0].item(), 4),
+                    "积极(1)": round(prob[1].item(), 4),
+                    "消极(2)": round(prob[2].item(), 4)
+                }
+            })
+        
+        # 更新进度回调
+        if progress_callback:
+            current_batch = (batch_idx // batch_size) + 1
+            progress_callback(current_batch, total_batches)
+    
+    # 3. 合并结果（包括无效文本）
+    all_results = []
+    result_idx = 0
+    for idx, text in enumerate(text_list):
+        if idx in valid_indices:
+            all_results.append(batch_results[result_idx])
+            result_idx += 1
+        else:
+            # 无效文本的占位结果
+            all_results.append({
+                "原始文本": text,
+                "清洗后文本": "",
+                "预测标签": -1,
+                "情感类别": "无效文本",
+                "置信度": 0.0,
+                "各类别置信度": {"中性(0)": 0.0, "积极(1)": 0.0, "消极(2)": 0.0}
+            })
+    
+    return all_results
 
 def save_predict_results(results, save_path="./预测结果.xlsx"):
     df = pd.DataFrame(results)
@@ -190,25 +282,42 @@ class SentimentAnalyzer:
         }
         return sentiment, confidence, detailed_scores
 
-    def batch_predict(self, texts):
+    def batch_predict(self, texts, batch_size=8, progress_callback=None):
+        """
+        优化的批量预测方法
+        """
+        # 直接调用优化后的批量函数
+        raw_results = predict_batch_texts(
+            texts, 
+            self.preprocessor, 
+            self.tokenizer, 
+            self.model,
+            batch_size=batch_size,
+            progress_callback=progress_callback
+        )
+        
+        # 转换为前端需要的格式
         results = []
-        for text in texts:
-            try:
-                sentiment, confidence, detailed_scores = self.predict(text)
+        for r in raw_results:
+            if r["情感类别"] == "无效文本":
                 results.append({
-                    'text': text,
-                    'sentiment': sentiment,
-                    'confidence': confidence,
-                    'detailed_scores': detailed_scores
-                })
-            except Exception as e:
-                results.append({
-                    'text': text,
-                    'sentiment': '错误',
+                    'text': r["原始文本"],
+                    'sentiment': '无效',
                     'confidence': 0.0,
-                    'detailed_scores': {'消极': 0.0, '中性': 0.0, '积极': 0.0},
-                    'error': str(e)
+                    'detailed_scores': {'消极': 0.0, '中性': 0.0, '积极': 0.0}
                 })
+            else:
+                results.append({
+                    'text': r["原始文本"],
+                    'sentiment': r["情感类别"],
+                    'confidence': r["置信度"],
+                    'detailed_scores': {
+                        '消极': r["各类别置信度"]["消极(2)"],
+                        '中性': r["各类别置信度"]["中性(0)"],
+                        '积极': r["各类别置信度"]["积极(1)"]
+                    }
+                })
+        
         return results
 
 if __name__ == "__main__":
